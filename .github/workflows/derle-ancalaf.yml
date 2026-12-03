@@ -1,0 +1,83 @@
+name: ancalaf iOS derle
+
+# İmzasız derleme + simülatörde ekran görüntüsü (Medowl'un derle-medowl.yml'inden türedi).
+# ⚠️ Kaynak private repodan (pexatasoy/ancalaf, derleme dalı; yayinla-ios.sh hazırlar).
+on:
+  workflow_dispatch:
+
+jobs:
+  derle:
+    runs-on: macos-26
+    steps:
+      - name: Kaynağı çek
+        uses: actions/checkout@v4
+        with:
+          repository: pexatasoy/ancalaf
+          ref: derleme
+          ssh-key: ${{ secrets.ANAHTAR_ANCALAF }}
+          persist-credentials: false
+
+      - name: Bu derlemedeki kaynak
+        run: |
+          git log -1 --format='paket: %h  %cd'
+          cat DAMGA.txt
+          xcodebuild -version
+
+      - name: XcodeGen
+        run: brew install xcodegen && xcodegen generate
+
+      - name: Derle (imzasız)
+        run: |
+          set -o pipefail
+          if ! xcodebuild -project Ancalaf.xcodeproj -scheme Ancalaf -configuration Release -sdk iphoneos \
+            -derivedDataPath yapi CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=NO \
+            build > derleme.log 2>&1; then
+              echo "================== DERLEME HATALARI =================="
+              grep -E "error:" derleme.log | sed "s|$PWD/||" | sort -u | head -60
+              echo "====================================================="
+              exit 1
+          fi
+          echo "✅ derleme başarılı"
+          ls yapi/Build/Products/Release-iphoneos/Ancalaf.app/PlugIns/ || true
+
+      - name: Tam günlüğü sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: derleme-gunlugu
+          path: derleme.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # Uygulama canlı siteyi açar; ekran görüntüsü kabuğun (güvenli alan, açılış, alt menü) doğru durduğunu gösterir.
+      - name: Simülatör ekran görüntüleri
+        continue-on-error: true
+        run: |
+          xcodebuild -project Ancalaf.xcodeproj -scheme Ancalaf -configuration Debug -sdk iphonesimulator \
+            -derivedDataPath sim CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO -quiet build || exit 0
+          UYG=$(find sim/Build/Products -name "Ancalaf.app" -maxdepth 3 | head -1)
+          [ -z "$UYG" ] && exit 0
+          mkdir -p gorseller
+          UDID=$(xcrun simctl list devices available | grep -m1 "iPhone 17 Pro (" | grep -oE "[0-9A-F-]{36}") || true
+          [ -z "$UDID" ] && UDID=$(xcrun simctl list devices available | grep -m1 "iPhone" | grep -oE "[0-9A-F-]{36}")
+          [ -z "$UDID" ] && exit 0
+          xcrun simctl boot "$UDID" >/dev/null 2>&1 || true
+          xcrun simctl bootstatus "$UDID" -b >/dev/null 2>&1 || true
+          xcrun simctl status_bar "$UDID" override --time 9:41 --batteryState charged --batteryLevel 100 || true
+          xcrun simctl install "$UDID" "$UYG" || exit 0
+          xcrun simctl launch "$UDID" com.ancalaf.app || true
+          sleep 2; xcrun simctl io "$UDID" screenshot gorseller/00-acilis.png || true
+          sleep 10; xcrun simctl io "$UDID" screenshot gorseller/01-ana.png || true
+          xcrun simctl openurl "$UDID" "https://ancalaf.atasoy.dev/giris" >/dev/null 2>&1 || true
+          xcrun simctl spawn "$UDID" log show --last 5m --predicate 'process == "Ancalaf"' --style compact 2>/dev/null \
+            | grep -iE "fatal|crash|error|exception" | tail -60 > gorseller/simulator-gunlugu.txt || true
+          ls -la gorseller/
+
+      - name: Ekran görüntülerini sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ekran-goruntuleri
+          path: gorseller/
+          retention-days: 7
+          if-no-files-found: ignore
