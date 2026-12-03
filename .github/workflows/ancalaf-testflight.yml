@@ -1,0 +1,166 @@
+name: ancalaf iOS — TestFlight
+
+# İmzalı derleme ve App Store Connect'e yükleme (teamplanOS akışının uyarlaması).
+#
+# ⚠️ Kaynak depodan DEĞİL sunucudan geliyor; depoda yalnız bu tarif duruyor.
+# ⚠️ İmza malzemesi gizli değişkenlerde, depoda değil (depo public):
+#      IMZA_P12 + IMZA_P12_PAROLA  → takımın dağıtım sertifikası (öteki uygulamalarla ORTAK)
+#      ANCALAF_PROFIL + ANCALAF_PAYLAS_PROFIL → uygulamanın ve paylaş ekinin App Store profilleri
+#      ASC_KEY_P8 / ASC_KEY_ID / ASC_ISSUER_ID → App Store Connect API anahtarı
+#      TAKIM_ID                    → geliştirici takımı
+# ⚠️ Yükleme altool'a kullanıcı adı/parola ile DEĞİL API anahtarıyla yapılıyor:
+#    iki adımlı doğrulama sorun çıkarmıyor.
+# ⚠️ "Bu sürümde ne var" notu BURADA verilemiyor: altool yüklerken not
+#    alanı kabul etmiyor, not ancak derleme işlendikten sonra App Store
+#    Connect API'siyle yazılabiliyor → `ci/testflight_kur.py not "..."`.
+#    (Ters Kule'de bu bir `workflow_dispatch` girdisi olarak duruyor ama
+#    akışın hiçbir adımı onu kullanmıyor — buraya kopyalanmadı.)
+on:
+  workflow_dispatch:
+
+jobs:
+  yayinla:
+    runs-on: macos-26
+    steps:
+      # Kaynak PRIVATE repodan: pexatasoy/ancalaf, `derleme` dalı (yayınla betiğinin hazırladığı
+      # paket; eskiden herkese açık zip'ti). Okuma: repoya özel salt-okunur deploy key (ANAHTAR_ANCALAF).
+      - name: Kaynağı çek
+        uses: actions/checkout@v4
+        with:
+          repository: pexatasoy/ancalaf
+          ref: derleme
+          ssh-key: ${{ secrets.ANAHTAR_ANCALAF }}
+          persist-credentials: false
+
+      - name: Bu derlemedeki kaynak
+        run: |
+          git log -1 --format='paket: %h  %cd'
+          cat DAMGA.txt
+
+      - name: XcodeGen
+        run: brew install xcodegen
+
+      - name: Xcode projesi
+        run: xcodegen generate
+
+      # ⚠️ GEÇİCİ ANAHTAR ZİNCİRİ: koşucunun varsayılan zincirine yazmak
+      # yerine bu koşuya özel bir zincir kuruluyor, koşu bitince yok oluyor.
+      - name: İmza malzemesini kur
+        env:
+          P12: ${{ secrets.IMZA_P12 }}
+          P12_PAROLA: ${{ secrets.IMZA_P12_PAROLA }}
+          PROFIL: ${{ secrets.ANCALAF_PROFIL }}
+          PROFIL_EK: ${{ secrets.ANCALAF_PAYLAS_PROFIL }}
+        run: |
+          ZINCIR=$RUNNER_TEMP/imza.keychain-db
+          ZP=$(openssl rand -base64 24)
+          security create-keychain -p "$ZP" "$ZINCIR"
+          security set-keychain-settings -lut 21600 "$ZINCIR"
+          security unlock-keychain -p "$ZP" "$ZINCIR"
+          echo "$P12" | base64 --decode > $RUNNER_TEMP/dagitim.p12
+          security import $RUNNER_TEMP/dagitim.p12 -P "$P12_PAROLA" -A -t cert -f pkcs12 -k "$ZINCIR"
+          # ⚠️ Bu satır olmazsa codesign her imzada parola soruyor ve koşu
+          # sessizce takılıyor (kimse cevap veremez).
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$ZP" "$ZINCIR" > /dev/null
+          security list-keychain -d user -s "$ZINCIR" login.keychain-db
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "$PROFIL" | base64 --decode \
+            > ~/Library/MobileDevice/Provisioning\ Profiles/ancalaf.mobileprovision
+          echo "$PROFIL_EK" | base64 --decode \
+            > ~/Library/MobileDevice/Provisioning\ Profiles/ancalaf-paylas.mobileprovision
+          echo "kurulu sertifikalar:"
+          security find-identity -v -p codesigning "$ZINCIR"
+
+      - name: Arşivle
+        run: |
+          set -o pipefail
+          # ⚠️ Derleme numarası = koşu numarası. App Store Connect aynı
+          # numarayı ikinci kez KABUL ETMİYOR; elle artırmak unutuluyor.
+          if ! xcodebuild archive \
+            -project Ancalaf.xcodeproj \
+            -scheme Ancalaf \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath $RUNNER_TEMP/Ancalaf.xcarchive \
+            -allowProvisioningUpdates \
+            DEVELOPMENT_TEAM=${{ secrets.TAKIM_ID }} \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            > arsiv.log 2>&1; then
+              echo "=============== ARŞİV HATALARI ==============="
+              grep -E "error:" arsiv.log | sed "s|$PWD/||" | sort -u | head -60
+              echo "=============================================="
+              exit 1
+          fi
+          echo "✅ arşiv hazır (derleme ${{ github.run_number }})"
+
+      - name: .ipa'ya çıkar
+        run: |
+          cat > $RUNNER_TEMP/disari.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>${{ secrets.TAKIM_ID }}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>provisioningProfiles</key><dict>
+              <key>com.ancalaf.app</key><string>Ancalaf App Store</string>
+              <key>com.ancalaf.app.paylas</key><string>Ancalaf Paylas App Store</string>
+            </dict>
+            <key>uploadSymbols</key><true/>
+          </dict></plist>
+          PLIST
+          set -o pipefail
+          if ! xcodebuild -exportArchive \
+            -archivePath $RUNNER_TEMP/Ancalaf.xcarchive \
+            -exportPath $RUNNER_TEMP/cikti \
+            -exportOptionsPlist $RUNNER_TEMP/disari.plist \
+            > cikar.log 2>&1; then
+              echo "=============== ÇIKARMA HATALARI ==============="
+              grep -E "error:|Error" cikar.log | sort -u | head -40
+              exit 1
+          fi
+          ls -lh $RUNNER_TEMP/cikti/
+
+      - name: İmzalı ipa'yı sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ancalaf-imzali-ipa-${{ github.run_number }}
+          path: ${{ runner.temp }}/cikti/*.ipa
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: App Store Connect'e yükle
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          # ⚠️ Anahtar dosyasının adı KALIBA UYMAK ZORUNDA:
+          #    ~/private_keys/AuthKey_<KEYID>.p8
+          mkdir -p ~/private_keys
+          echo "$ASC_KEY_P8" > ~/private_keys/AuthKey_${{ secrets.ASC_KEY_ID }}.p8
+          IPA=$(ls $RUNNER_TEMP/cikti/*.ipa | head -1)
+          xcrun altool --upload-app -f "$IPA" -t ios \
+            --apiKey ${{ secrets.ASC_KEY_ID }} \
+            --apiIssuer ${{ secrets.ASC_ISSUER_ID }}
+          echo "✅ yüklendi — App Store Connect'te işlenmesi birkaç dakika sürer"
+
+      # Çökme raporları dSYM olmadan okunamıyor (Işık'ta bir kez saklanmamıştı).
+      - name: Sembolleri (dSYM) sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsym-${{ github.run_number }}
+          path: ${{ runner.temp }}/Ancalaf.xcarchive/dSYMs/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Günlükleri sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testflight-gunlugu-${{ github.run_number }}
+          path: |
+            arsiv.log
+            cikar.log
+          retention-days: 7
+          if-no-files-found: ignore
