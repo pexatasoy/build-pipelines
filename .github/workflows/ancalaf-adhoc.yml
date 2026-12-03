@@ -1,0 +1,147 @@
+name: ancalaf iOS — Ad Hoc
+
+# Ad Hoc imzalı .ipa: TestFlight'sız doğrudan link (itms-services) ile, yalnız profildeki iPhone'lara kurulur.
+# ⚠️ Kaynak private repodan (pexatasoy/ancalaf, derleme dalı). İmza gizli değişkenlerde:
+#      IMZA_P12 + IMZA_P12_PAROLA (ortak dağıtım sertifikası), ANCALAF_ADHOC + ANCALAF_PAYLAS_ADHOC, TAKIM_ID.
+#    Profiller: ci/adhoc_kur.py kur && ci/kos.sh sir
+on:
+  workflow_dispatch:
+
+jobs:
+  yayinla:
+    runs-on: macos-26
+    steps:
+      # Kaynak PRIVATE repodan: pexatasoy/ancalaf, `derleme` dalı (yayınla betiğinin hazırladığı
+      # paket; eskiden herkese açık zip'ti). Okuma: repoya özel salt-okunur deploy key (ANAHTAR_ANCALAF).
+      - name: Kaynağı çek
+        uses: actions/checkout@v4
+        with:
+          repository: pexatasoy/ancalaf
+          ref: derleme
+          ssh-key: ${{ secrets.ANAHTAR_ANCALAF }}
+          persist-credentials: false
+
+      - name: Bu derlemedeki kaynak
+        run: |
+          git log -1 --format='paket: %h  %cd'
+          cat DAMGA.txt
+
+      - name: XcodeGen
+        run: brew install xcodegen
+
+      # project.yml App Store profillerini adlandırıyor; Ad Hoc'ta aynı yapı, profil adları farklı.
+      - name: Xcode projesi (Ad Hoc profilleri)
+        run: |
+          sed -i '' -e 's/"Ancalaf App Store"/"Ancalaf Ad Hoc"/' -e 's/"Ancalaf Paylas App Store"/"Ancalaf Paylas Ad Hoc"/' project.yml
+          grep -n PROVISIONING_PROFILE_SPECIFIER project.yml
+          xcodegen generate
+
+      # ⚠️ GEÇİCİ ANAHTAR ZİNCİRİ: koşucunun varsayılan zincirine yazmak
+      # yerine bu koşuya özel bir zincir kuruluyor, koşu bitince yok oluyor.
+      - name: İmza malzemesini kur
+        env:
+          P12: ${{ secrets.IMZA_P12 }}
+          P12_PAROLA: ${{ secrets.IMZA_P12_PAROLA }}
+          PROFIL: ${{ secrets.ANCALAF_ADHOC }}
+          PROFIL_EK: ${{ secrets.ANCALAF_PAYLAS_ADHOC }}
+        run: |
+          ZINCIR=$RUNNER_TEMP/imza.keychain-db
+          ZP=$(openssl rand -base64 24)
+          security create-keychain -p "$ZP" "$ZINCIR"
+          security set-keychain-settings -lut 21600 "$ZINCIR"
+          security unlock-keychain -p "$ZP" "$ZINCIR"
+          echo "$P12" | base64 --decode > $RUNNER_TEMP/dagitim.p12
+          security import $RUNNER_TEMP/dagitim.p12 -P "$P12_PAROLA" -A -t cert -f pkcs12 -k "$ZINCIR"
+          # ⚠️ Bu satır olmazsa codesign her imzada parola soruyor ve koşu
+          # sessizce takılıyor (kimse cevap veremez).
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$ZP" "$ZINCIR" > /dev/null
+          security list-keychain -d user -s "$ZINCIR" login.keychain-db
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "$PROFIL" | base64 --decode \
+            > ~/Library/MobileDevice/Provisioning\ Profiles/ancalaf.mobileprovision
+          echo "$PROFIL_EK" | base64 --decode \
+            > ~/Library/MobileDevice/Provisioning\ Profiles/ancalaf-paylas.mobileprovision
+          echo "kurulu sertifikalar:"
+          security find-identity -v -p codesigning "$ZINCIR"
+
+      - name: Arşivle
+        run: |
+          set -o pipefail
+          # ⚠️ Derleme numarası = koşu numarası. App Store Connect aynı
+          # numarayı ikinci kez KABUL ETMİYOR; elle artırmak unutuluyor.
+          if ! xcodebuild archive \
+            -project Ancalaf.xcodeproj \
+            -scheme Ancalaf \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath $RUNNER_TEMP/Ancalaf.xcarchive \
+            -allowProvisioningUpdates \
+            DEVELOPMENT_TEAM=${{ secrets.TAKIM_ID }} \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            > arsiv.log 2>&1; then
+              echo "=============== ARŞİV HATALARI ==============="
+              grep -E "error:" arsiv.log | sed "s|$PWD/||" | sort -u | head -60
+              echo "=============================================="
+              exit 1
+          fi
+          echo "✅ arşiv hazır (derleme ${{ github.run_number }})"
+
+      - name: .ipa'ya çıkar
+        run: |
+          cat > $RUNNER_TEMP/disari.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>release-testing</string>
+            <key>teamID</key><string>${{ secrets.TAKIM_ID }}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>provisioningProfiles</key><dict>
+              <key>com.ancalaf.app</key><string>Ancalaf Ad Hoc</string>
+              <key>com.ancalaf.app.paylas</key><string>Ancalaf Paylas Ad Hoc</string>
+            </dict>
+            <key>compileBitcode</key><false/>
+            <key>thinning</key><string>&lt;none&gt;</string>
+          </dict></plist>
+          PLIST
+          set -o pipefail
+          if ! xcodebuild -exportArchive \
+            -archivePath $RUNNER_TEMP/Ancalaf.xcarchive \
+            -exportPath $RUNNER_TEMP/cikti \
+            -exportOptionsPlist $RUNNER_TEMP/disari.plist \
+            > cikar.log 2>&1; then
+              echo "=============== ÇIKARMA HATALARI ==============="
+              grep -E "error:|Error" cikar.log | sort -u | head -40
+              exit 1
+          fi
+          ls -lh $RUNNER_TEMP/cikti/
+          echo "✅ ipa hazır (derleme ${{ github.run_number }})"
+
+      - name: İmzalı ipa'yı sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ancalaf-ipa
+          path: ${{ runner.temp }}/cikti/*.ipa
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # Çökme raporları dSYM olmadan okunamıyor (Işık'ta bir kez saklanmamıştı).
+      - name: Sembolleri (dSYM) sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsym-${{ github.run_number }}
+          path: ${{ runner.temp }}/Ancalaf.xcarchive/dSYMs/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Günlükleri sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testflight-gunlugu-${{ github.run_number }}
+          path: |
+            arsiv.log
+            cikar.log
+          retention-days: 7
+          if-no-files-found: ignore
