@@ -1,0 +1,155 @@
+name: Truthmetric iOS derle
+
+# İmzasız derleme + simülatörde ekran görüntüsü (ContacTeam Cep hattından türedi).
+# ⚠️ Kaynak depodan DEĞİL sunucudan gelir (yayinla-ios.sh ile yayınlanır); depoda yalnız bu tarif durur.
+on:
+  workflow_dispatch:
+
+jobs:
+  derle:
+    runs-on: macos-26
+
+    steps:
+      # Kaynak PRIVATE repodan: pexatasoy/truthmetric-ios, `derleme` dalı (yayınla betiğinin hazırladığı
+      # paket; eskiden herkese açık zip'ti). Okuma: repoya özel salt-okunur deploy key (ANAHTAR_TRUTHMETRIC_IOS).
+      - name: Kaynağı çek
+        uses: actions/checkout@v4
+        with:
+          repository: pexatasoy/truthmetric-ios
+          ref: derleme
+          ssh-key: ${{ secrets.ANAHTAR_TRUTHMETRIC_IOS }}
+          persist-credentials: false
+
+      - name: Bu derlemedeki kaynak
+        run: |
+          git log -1 --format='paket: %h  %cd'
+          echo "--- bu derlemedeki kaynak ---"
+          cat DAMGA.txt
+
+      - name: Ortamı göster
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: XcodeGen kur
+        run: brew install xcodegen
+
+      - name: Xcode projesini üret
+        run: xcodegen generate
+
+      - name: Derle (imzasız)
+        run: |
+          set -o pipefail
+          if ! xcodebuild \
+            -project Truthmetric.xcodeproj \
+            -scheme Truthmetric \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath yapi \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=NO \
+            build > derleme.log 2>&1; then
+              echo ""
+              echo "================== DERLEME HATALARI =================="
+              grep -E "error:" derleme.log | sed "s|$PWD/||" | sort -u | head -60
+              echo "====================================================="
+              exit 1
+          fi
+          echo "✅ derleme başarılı"
+
+      - name: Tam günlüğü sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: derleme-gunlugu
+          path: derleme.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # SwiftUI Linux'ta derlenmiyor; arayüzü GÖRMENİN tek yolu bu.
+      # DEBUG derlemesi -jeton, -ekran ve -sunucu bayraklarını okur (Truthmetric/Uygulama/Perde.swift).
+      # Jeton gizli değişkenden (TM_SS_JETON): Truthmetric'in kendi deneme oturumu. Müşteri verisi ekran görüntüsüne GİRMEZ.
+      - name: Simülatör ekran görüntüleri
+        continue-on-error: true
+        env:
+          SS_JETON: ${{ secrets.TM_SS_JETON }}
+          SS_SUNUCU: ${{ secrets.TM_SS_SUNUCU }}
+        run: |
+          xcodebuild \
+            -project Truthmetric.xcodeproj -scheme Truthmetric \
+            -configuration Debug -sdk iphonesimulator \
+            -derivedDataPath sim \
+            CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            -quiet build || exit 0
+          UYG=$(find sim/Build/Products -name "Truthmetric.app" -maxdepth 3 | head -1)
+          echo "uygulama: $UYG"
+          [ -z "$UYG" ] && exit 0
+          mkdir -p gorseller
+          UDID=$(xcrun simctl list devices available | grep -m1 "iPhone 17 Pro (" | grep -oE "[0-9A-F-]{36}") || true
+          [ -z "$UDID" ] && UDID=$(xcrun simctl list devices available | grep -m1 "iPhone" | grep -oE "[0-9A-F-]{36}")
+          [ -z "$UDID" ] && exit 0
+          xcrun simctl boot "$UDID" >/dev/null 2>&1 || true
+          xcrun simctl bootstatus "$UDID" -b >/dev/null 2>&1 || true
+          xcrun simctl status_bar "$UDID" override --time "9:41" --batteryState charged --batteryLevel 100 \
+            --cellularMode active --cellularBars 4 --wifiBars 3 --dataNetwork wifi || true
+          xcrun simctl spawn "$UDID" defaults write -g AppleLanguages -array tr-TR || true
+          xcrun simctl spawn "$UDID" defaults write -g AppleLocale -string tr_TR || true
+          xcrun simctl install "$UDID" "$UYG" || exit 0
+          xcrun simctl privacy "$UDID" grant notifications ai.truthmetric.app || true
+          SUNUCU=()
+          [ -n "$SS_SUNUCU" ] && SUNUCU=(-sunucu "$SS_SUNUCU")
+
+          cek() {   # cek <dosya-adı> <bekleme> [ek bayraklar...]
+            AD=$1; BEKLE=$2; shift 2
+            xcrun simctl terminate "$UDID" ai.truthmetric.app >/dev/null 2>&1 || true
+            xcrun simctl launch "$UDID" ai.truthmetric.app "${SUNUCU[@]}" "$@" >/dev/null 2>&1 || true
+            sleep "$BEKLE"
+            xcrun simctl io "$UDID" screenshot "gorseller/$AD.png" || true
+          }
+
+          cek 00-giris 8
+          if [ -n "$SS_JETON" ]; then
+            while read -r AD EKRAN; do
+              [ -z "$AD" ] && continue
+              case "$AD" in \#*) continue;; esac
+              cek "$AD" 9 -jeton "$SS_JETON" -ekran "$EKRAN"
+            done < EKRANLAR.txt
+            xcrun simctl ui "$UDID" appearance dark || true
+            for E in bugun kampanyalar onaylar asistan menu; do cek "koyu-$E" 9 -jeton "$SS_JETON" -ekran "$E"; done
+          else
+            echo "⚠️ TM_SS_JETON yok — yalnız giriş ekranı çekildi."
+            xcrun simctl ui "$UDID" appearance dark || true
+            cek koyu-00-giris 8
+          fi
+
+          xcrun simctl terminate "$UDID" ai.truthmetric.app >/dev/null 2>&1 || true
+          xcrun simctl spawn "$UDID" log show --last 15m \
+            --predicate 'process == "Truthmetric"' --style compact 2>/dev/null \
+            | grep -iE "fatal|crash|error|exception|decod" | tail -120 \
+            > gorseller/simulator-gunlugu.txt || true
+          ls -la gorseller/ || true
+
+      - name: Ekran görüntülerini sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ekran-goruntuleri
+          path: gorseller/
+          retention-days: 3
+          if-no-files-found: ignore
+
+      - name: .ipa dosyasına paketle
+        run: |
+          mkdir -p Payload
+          cp -R yapi/Build/Products/Release-iphoneos/Truthmetric.app Payload/
+          zip -qry Truthmetric.ipa Payload
+          ls -lh Truthmetric.ipa
+
+      - name: İndirilebilir hale getir
+        uses: actions/upload-artifact@v4
+        with:
+          name: truthmetric-ipa
+          path: Truthmetric.ipa
+          retention-days: 30
