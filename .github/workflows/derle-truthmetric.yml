@@ -7,7 +7,7 @@ on:
 
 jobs:
   derle:
-    runs-on: macos-26
+    runs-on: macos-15
 
     steps:
       # Kaynak PRIVATE repodan: pexatasoy/truthmetric-ios, `derleme` dalı (yayınla betiğinin hazırladığı
